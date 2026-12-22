@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import csv
+import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 from pathlib import Path
 
@@ -208,6 +210,115 @@ class BudgetAppTests(unittest.TestCase):
         for row in [rows[0], *rows[2:]]:
             fields = row.split(" | ")
             self.assertEqual([display_width(field) for field in fields[:5]], [35, 10, 7, 32, 14])
+
+    def test_reopen_keeps_transactions_and_budget(self) -> None:
+        tx_id = self.add()
+        self.command("budget", "set", "-month", "2026-01", "-amount", "25000")
+        original = {path.name: path.read_bytes() for path in self.data.glob("*.jsonl")}
+        # command()는 매번 새로운 Python 프로세스를 시작한다.
+        self.assertIn(tx_id, self.command("list").stdout)
+        self.assertIn("25,000원", self.command("budget", "get", "-month", "2026-01").stdout)
+        self.assertEqual(original, {path.name: path.read_bytes() for path in self.data.glob("*.jsonl")})
+
+    def test_process_lock_conflict_and_crash_release(self) -> None:
+        tx_id = self.add()
+        original = {path.name: path.read_bytes() for path in self.data.glob("*.jsonl")}
+        script = (
+            "from pathlib import Path\n"
+            "from budget_app.storage import lock_data_directory\n"
+            "import sys\n"
+            "with lock_data_directory(Path(sys.argv[1])):\n"
+            "    print('locked', flush=True)\n"
+            "    sys.stdin.read()\n"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-c", script, str(self.data)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", env={**os.environ, "PYTHONUTF8": "1"},
+        ) as holder:
+            try:
+                self.assertEqual(holder.stdout.readline().strip(), "locked")
+                for args in (("list",), ("update", "-id", tx_id, "-amount", "300"),
+                             ("backup",)):
+                    result = self.command(*args, expected=1)
+                    self.assertIn("동시 실행 충돌", result.stderr)
+                self.assertEqual(original, {path.name: path.read_bytes() for path in self.data.glob("*.jsonl")})
+            finally:
+                holder.kill()
+                holder.communicate(timeout=10)
+        # 강제 종료된 프로세스의 잠금은 운영체제가 해제한다.
+        self.assertIn(tx_id, self.command("list").stdout)
+        self.assertTrue((self.data / ".budget-app.lock").exists())
+
+    def test_validation_and_command_log_are_independent(self) -> None:
+        from budget_app.decorators import validate_inputs
+        from budget_app.models import AppError
+        called: list[int] = []
+
+        def check(number: int) -> None:
+            if number <= 0:
+                raise AppError("invalid number", "positive integer")
+
+        @validate_inputs(check)
+        def operation(number: int) -> int:
+            called.append(number)
+            return number
+
+        with self.assertRaises(AppError):
+            operation(0)
+        self.assertEqual(called, [])
+        self.assertEqual(operation(1), 1)
+        self.assertEqual(called, [1])
+        self.command("list", "-limit", "0", expected=1)
+        self.assertFalse((self.data / "transactions.jsonl").exists())
+        self.add(memo="private-memo")
+        self.command("summary", "-month", "2026-01")
+        log = (self.data / "commands.log").read_text(encoding="utf-8")
+        records = [json.loads(line) for line in log.splitlines()]
+        self.assertEqual([r["status"] for r in records], ["error", "success", "success"])
+        self.assertEqual([r["exit_code"] for r in records], [1, 0, 0])
+        self.assertEqual(records[0]["error_type"], "AppError")
+        self.assertNotIn("private-memo", log)
+        self.assertNotIn("15000", log)
+        self.command("export", "-out", str(self.data / ".budget-app.lock"), "-month", "2026-01", expected=1)
+        self.command("export", "-out", str(self.data / "commands.log"), "-month", "2026-01", expected=1)
+
+    def test_strict_import_and_fatal_csv_rollback(self) -> None:
+        self.add()
+        target = self.data / "transactions.jsonl"
+        original = target.read_bytes()
+        source = self.root / "mixed.csv"
+        source.write_text(
+            "date,type,category,amount,memo,tags\n"
+            "2026-01-20,expense,food,1000,good,\n"
+            "2026-01-21,expense,food,-1,bad,\n",
+            encoding="utf-8",
+        )
+        out = self.command("import", "-from", str(source), "-strict", expected=1).stdout
+        self.assertIn("imported=0, skipped=1", out)
+        self.assertIn("[롤백]", out)
+        self.assertEqual(target.read_bytes(), original)
+        source.write_text(
+            'date,type,category,amount,memo,tags\n2026-01-20,expense,food,1000,good,\n'
+            '2026-01-21,expense,food,2000,"unterminated\n',
+            encoding="utf-8",
+        )
+        self.command("import", "-from", str(source), expected=1)
+        self.assertEqual(target.read_bytes(), original)
+        source.write_text("date,type,category,amount,amount\n2026-01-20,expense,food,1000,2000\n",
+                          encoding="utf-8")
+        self.command("import", "-from", str(source), expected=1)
+        self.assertEqual(target.read_bytes(), original)
+
+    def test_atomic_write_rollback_on_replace_failure(self) -> None:
+        from budget_app.storage import atomic_write
+        target = self.root / "atomic.jsonl"
+        target.write_bytes(b"original\n")
+        with patch("budget_app.storage.os.replace", side_effect=OSError("simulated I/O failure")):
+            with self.assertRaises(OSError):
+                atomic_write(target, lambda output: output.write("replacement\n"))
+        self.assertEqual(target.read_bytes(), b"original\n")
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
 
 
 if __name__ == "__main__":
