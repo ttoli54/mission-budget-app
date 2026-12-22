@@ -1,14 +1,64 @@
 from __future__ import annotations
 
 import csv
+import json
 import sys
+from argparse import Namespace
 from collections.abc import Callable
+from datetime import datetime, timezone
 from functools import wraps
-from typing import ParamSpec
+from pathlib import Path
+from time import perf_counter
+from typing import ParamSpec, TypeVar
 
 from .models import AppError
+from .storage import LOG_NAME
 
 P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def validate_inputs(validator: Callable[P, None]) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """검증 실패 시 본 함수가 실행되지 않도록 입력 검증을 독립시킨다."""
+    def decorate(function: Callable[P, R]) -> Callable[P, R]:
+        @wraps(function)
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+            validator(*args, **kwargs)
+            return function(*args, **kwargs)
+        return wrapper
+    return decorate
+
+
+def _append_command_log(args: Namespace, record: dict[str, object]) -> None:
+    try:
+        with (Path(args.data_dir) / LOG_NAME).open("a", encoding="utf-8") as output:
+            output.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        # 진단 로그 실패가 정상 거래의 성공/실패 상태를 바꾸지 않도록 한다.
+        print("[경고] 명령 실행 로그를 기록하지 못했습니다.", file=sys.stderr)
+
+
+def log_command(function: Callable[[Namespace], int]) -> Callable[[Namespace], int]:
+    """명령과 결과만 기록한다. 거래 ID, 금액, 메모, 입력값 및 경로는 기록하지 않는다."""
+    @wraps(function)
+    def wrapper(args: Namespace) -> int:
+        start = perf_counter()
+        record: dict[str, object] = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "command": args.command,
+            "action": getattr(args, "action", None),
+        }
+        try:
+            code = function(args)
+            record.update(status="success" if code == 0 else "partial_or_error", exit_code=code)
+            return code
+        except (Exception, KeyboardInterrupt) as error:
+            record.update(status="error", exit_code=1, error_type=type(error).__name__)
+            raise
+        finally:
+            record["duration_ms"] = round((perf_counter() - start) * 1000, 2)
+            _append_command_log(args, record)
+    return wrapper
 
 
 def handle_errors(function: Callable[P, int]) -> Callable[P, int]:

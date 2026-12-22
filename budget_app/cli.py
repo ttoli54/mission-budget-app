@@ -5,12 +5,12 @@ import sys
 from itertools import islice
 from pathlib import Path
 
-from .decorators import handle_errors
+from .decorators import handle_errors, log_command, validate_inputs
 from .models import AppError, positive_int, validate_month
 from .backup import create_backup
 from .formatters import print_transactions
 from .service import BudgetService, Filters
-from .storage import DataStore
+from .storage import DataStore, lock_data_directory
 
 
 class Parser(argparse.ArgumentParser):
@@ -67,6 +67,7 @@ def build_parser() -> Parser:
     delete.add_argument("-id", required=True)
     importing = commands.add_parser("import", help="CSV 가져오기")
     importing.add_argument("-from", dest="source", type=Path, required=True)
+    importing.add_argument("-strict", action="store_true", help="한 행이라도 오류가 있으면 전체 가져오기 취소")
     exporting = commands.add_parser("export", help="CSV 내보내기")
     exporting.add_argument("-out", type=Path, required=True)
     exporting.add_argument("-month")
@@ -122,9 +123,9 @@ def print_summary(service: BudgetService, month: str, top: int) -> None:
 
 
 def manage_budget(service: BudgetService, args: argparse.Namespace) -> None:
-    month = validate_month(args.month)
+    month = args.month
     if args.action == "set":
-        amount = positive_int(args.amount)
+        amount = args.amount
         service.store.budgets.set(month, amount)
         print(f"[저장 완료] {month} 예산 {amount:,}원")
     else:
@@ -170,18 +171,39 @@ def manage_recurring(service: BudgetService, args: argparse.Namespace) -> None:
         print(f"[삭제 완료] id={args.id}")
 
 
-@handle_errors
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+def validate_cli_options(args: argparse.Namespace) -> None:
+    """CLI 옵션의 날짜·양수·검색 조건을 명령 실행 전 검증하고 정규화한다."""
+    if args.command == "list":
+        args.limit = positive_int(args.limit)
+    elif args.command == "search":
+        args.filters = Filters(args.start, args.end, args.category, args.type, args.q, args.tag)
+    elif args.command == "summary":
+        args.month = validate_month(args.month)
+        args.top = positive_int(args.top)
+    elif args.command == "budget":
+        args.month = validate_month(args.month)
+        if args.action == "set":
+            args.amount = positive_int(args.amount)
+    elif args.command == "export":
+        args.filters = Filters(start=args.start, end=args.end, month=args.month)
+        if not args.filters.month and not (args.filters.start and args.filters.end):
+            raise AppError("내보내기 기간이 필요합니다.", "-month YYYY-MM 또는 -from YYYY-MM-DD -to YYYY-MM-DD를 지정하세요.")
+    elif args.command == "recurring" and args.action == "run":
+        args.month = validate_month(args.month)
+
+
+@log_command
+@validate_inputs(validate_cli_options)
+def execute_command(args: argparse.Namespace) -> int:
     service = BudgetService(DataStore(args.data_dir))
     if args.command == "add":
         interactive_add(service)
     elif args.command == "list":
-        print_transactions(islice(service.store.transactions.iter_all(), positive_int(args.limit)))
+        print_transactions(islice(service.store.transactions.iter_all(), args.limit))
     elif args.command == "search":
-        print_transactions(service.search(Filters(args.start, args.end, args.category, args.type, args.q, args.tag)))
+        print_transactions(service.search(args.filters))
     elif args.command == "summary":
-        print_summary(service, validate_month(args.month), positive_int(args.top))
+        print_summary(service, args.month, args.top)
     elif args.command == "budget":
         manage_budget(service, args)
     elif args.command == "category":
@@ -195,13 +217,15 @@ def main(argv: list[str] | None = None) -> int:
         service.delete(args.id)
         print(f"[삭제 완료] id={args.id}")
     elif args.command == "import":
-        count, issues = service.import_csv(args.source)
+        count, issues = service.import_csv(args.source, strict=args.strict)
         print(f"[완료] imported={count}, skipped={len(issues)}")
+        if args.strict and issues:
+            print("[롤백] 오류 행이 있어 정상 행도 저장하지 않았습니다.")
         for issue in issues:
             print(f"[오류] {issue}", file=sys.stderr)
         return 1 if issues else 0
     elif args.command == "export":
-        count = service.export_csv(args.out, Filters(start=args.start, end=args.end, month=args.month))
+        count = service.export_csv(args.out, args.filters)
         print(f"[완료] {args.out} ({count} records)")
     elif args.command == "backup":
         path = create_backup(service.store, args.out_dir)
@@ -209,3 +233,11 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "recurring":
         manage_recurring(service, args)
     return 0
+
+
+@handle_errors
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    # 초기화, 입력 대기, 무결성 검사, 저장, 백업 및 로그까지 하나의 잠금으로 보호.
+    with lock_data_directory(args.data_dir):
+        return execute_command(args)

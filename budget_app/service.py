@@ -11,7 +11,7 @@ from .models import (
     AppError, Transaction, category_name, parse_tags, positive_int,
     validate_date, validate_month, validate_type,
 )
-from .storage import DataStore, atomic_write
+from .storage import DataStore, LOCK_NAME, LOG_NAME, atomic_write
 from .recurring import RecurringRule, RecurringStore
 
 CSV_FIELDS = ("date", "type", "category", "amount", "memo", "tags")
@@ -169,7 +169,7 @@ class BudgetService:
             self.store.transactions.add_many(incoming)
         return len(incoming), len(candidates) - len(incoming)
 
-    def import_csv(self, path: Path) -> tuple[int, list[str]]:
+    def import_csv(self, path: Path, *, strict: bool = False) -> tuple[int, list[str]]:
         incoming: list[Transaction] = []
         issues: list[str] = []
         categories = self.store.categories.list()
@@ -177,6 +177,8 @@ class BudgetService:
             reader = csv.DictReader(source, strict=True)
             if not reader.fieldnames or not CSV_REQUIRED.issubset(reader.fieldnames):
                 raise AppError("CSV 필수 헤더가 없습니다.", "date,type,category,amount 헤더를 포함하세요.")
+            if len(set(reader.fieldnames)) != len(reader.fieldnames):
+                raise AppError("CSV에 중복 헤더가 있습니다.", "각 컬럼 이름은 한 번씩만 사용하세요.")
             for row in reader:
                 try:
                     if None in row:
@@ -193,6 +195,10 @@ class BudgetService:
                     incoming.append(tx)
                 except AppError as error:
                     issues.append(f"줄 {reader.line_num}: {error} / [힌트] {error.hint}")
+        # 파일 전체를 성공적으로 읽은 뒤 단 한 번 저장한다. 치명적 파싱/읽기 오류는
+        # 여기까지 도달하지 않아 기존 거래가 유지된다. strict에서는 행 오류도 전체 취소한다.
+        if strict and issues:
+            return 0, issues
         if incoming:
             self.store.transactions.add_many(incoming)
         return len(incoming), issues
@@ -200,7 +206,8 @@ class BudgetService:
     def export_csv(self, path: Path, filters: Filters) -> int:
         if not filters.month and not (filters.start and filters.end):
             raise AppError("내보내기 기간이 필요합니다.", "-month YYYY-MM 또는 -from YYYY-MM-DD -to YYYY-MM-DD를 지정하세요.")
-        if any(path.resolve() == saved.resolve() for saved in self.store.paths):
+        protected = (*self.store.paths, self.store.directory / LOCK_NAME, self.store.directory / LOG_NAME)
+        if any(path.resolve() == saved.resolve() for saved in protected):
             raise AppError("저장 파일을 내보내기 대상으로 지정할 수 없습니다.", "별도의 CSV 경로를 지정하세요.")
         count = 0
 

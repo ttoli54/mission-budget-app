@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import heapq
+import errno
 import json
 import os
 import tempfile
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import TextIO
@@ -12,6 +14,41 @@ from typing import TextIO
 from .models import AppError, Transaction, category_name, positive_int, validate_month
 
 DEFAULT_CATEGORIES = ("salary", "food", "transport", "shopping", "leisure", "etc")
+LOCK_NAME = ".budget-app.lock"
+LOG_NAME = "commands.log"
+
+
+@contextmanager
+def lock_data_directory(directory: Path) -> Iterator[None]:
+    """동일 데이터 디렉터리에 대한 CLI 명령을 프로세스 간 배타적으로 실행한다."""
+    directory = directory.resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    # 파일 자체는 남겨 둔다. 삭제/재생성하면 서로 다른 inode를 잠글 위험이 있다.
+    # 잠금은 운영체제가 관리하므로 프로세스가 강제 종료되어도 자동 해제된다.
+    with (directory / LOCK_NAME).open("a+b") as handle:
+        handle.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise AppError(
+                    "동시 실행 충돌: 다른 프로세스에서 저장 폴더를 사용 중입니다.",
+                    "다른 용돈기입장 명령이 끝난 뒤 다시 실행하세요. 잠금 파일을 삭제하지 마세요.",
+                ) from None
+            raise
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def atomic_write(path: Path, write: Callable[[TextIO], None]) -> None:
