@@ -4,3 +4,5 @@ data/
 test-data/
 export.csv
 *.tmp
+.budget-app.lock
+commands.log
